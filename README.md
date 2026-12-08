@@ -479,6 +479,33 @@ Every database request gets one JSON line in `audit.log`. The extension writes i
 - `BLOCKED`: the SQL guard refused it; `reason` says why
 - `ERROR`: an Oracle error, a timeout or a failed connection
 
+When the data protection changed a result, the line also has `hidden` and `masked` (column names)
+and `findings` (how many sensitive values were masked, withheld or contain links).
+
+**Personal data typed into a query is masked in the log.** Before a line is written, the SQL, the
+bind values, the block reason and any Oracle error are checked, and these are replaced:
+
+| Found | Logged as |
+|---|---|
+| Card number, IBAN | `****1111` (last 4) |
+| US SSN, Pakistan CNIC, UK NI number | `[hidden ID]` |
+| Email address | `[hidden email]` |
+| Run of 40+ letters and digits (encrypted-looking) | `[hidden value]` |
+
+`masked_in_log` then says what was masked:
+
+```json
+{"ts": "2026-12-08T10:15:02.114+00:00", "tool": "run_query", "status": "OK", "sql": "SELECT full_name FROM per_all_people_f WHERE attribute3 = '[hidden ID]' AND email_address = '[hidden email]'", "rows": 1, "masked_in_log": {"national ID": 1, "email address": 1}}
+```
+
+Everything else stays readable: tables, columns, names, dates, order and invoice numbers, status
+codes. So the log still shows who queried what and when, but not the identifiers. If a field can't
+be checked, it is written as `[not logged: could not be checked for personal data]`, never as is.
+Text that reads like instructions to an AI is kept in the log, as evidence.
+
+Other personal data typed into a query, such as a person's name, is still logged. Make the log
+folder readable by the admin's Windows account only.
+
 ## Tips for EBS
 
 - **Find before you query.** EBS has hundreds of thousands of objects. Start with `search_objects`,

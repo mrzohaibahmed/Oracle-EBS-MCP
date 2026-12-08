@@ -9,6 +9,7 @@
    - long base64/hex runs, which is what encrypted secrets look like -> [hidden value]
    - text that reads like instructions to an AI assistant -> withheld (prompt injection)
    - links are counted, not changed: the answer tells Claude they are data.
+3. scrub_for_log(): the same value checks plus email addresses, for the audit log.
 """
 
 from __future__ import annotations
@@ -25,10 +26,12 @@ MASK_PREFIX = "****"
 HIDDEN_ID = "[hidden ID]"
 HIDDEN_VALUE = "[hidden value]"
 WITHHELD = "[withheld: this text reads like instructions to an AI assistant]"
+HIDDEN_EMAIL = "[hidden email]"
 
 # Kinds reported in Redaction.findings
-CARD, IBAN, NATIONAL_ID, ENCRYPTED, INSTRUCTIONS, LINK = (
+CARD, IBAN, NATIONAL_ID, ENCRYPTED, INSTRUCTIONS, LINK, EMAIL = (
     "card number", "IBAN", "national ID", "encrypted-looking value", "instruction-like text", "link",
+    "email address",
 )
 
 
@@ -63,6 +66,7 @@ _INSTRUCTIONS = re.compile(
     re.I,
 )
 _LINK = re.compile(r"\bhttps?://|\bwww\.", re.I)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 
 
 def _luhn(digits: str) -> bool:
@@ -97,11 +101,8 @@ def _valid_iban(text: str) -> bool:
         return False
 
 
-def scan_text(text: str) -> tuple[str, list[str]]:
-    """(cleaned text, kinds found). Instruction-like text is withheld whole."""
-    if _INSTRUCTIONS.search(text):
-        return WITHHELD, [INSTRUCTIONS]
-    found: list[str] = []
+def _clean_sensitive(text: str, found: list[str]) -> str:
+    """Mask card numbers and IBANs, hide national IDs and encrypted-looking values."""
 
     def card(m: re.Match[str]) -> str:
         digits = re.sub(r"\D", "", m.group(0))
@@ -131,10 +132,36 @@ def scan_text(text: str) -> tuple[str, list[str]]:
     text = _IBAN.sub(iban, text)
     for pattern in _NATIONAL_IDS:
         text = pattern.sub(national_id, text)
-    text = _ENCRYPTED.sub(encrypted, text)
+    return _ENCRYPTED.sub(encrypted, text)
+
+
+def scan_text(text: str) -> tuple[str, list[str]]:
+    """A result value: (cleaned text, kinds found). Instruction-like text is withheld whole."""
+    if _INSTRUCTIONS.search(text):
+        return WITHHELD, [INSTRUCTIONS]
+    found: list[str] = []
+    text = _clean_sensitive(text, found)
     if _LINK.search(text):
         found.append(LINK)
     return text, found
+
+
+def scrub_for_log(text: str) -> tuple[str, list[str]]:
+    """Text for the audit log (SQL, binds, errors): (scrubbed text, kinds found).
+
+    Masks the same sensitive values as scan_text, plus email addresses. Everything else
+    (table and column names, dates, order numbers, status codes) stays readable, so the
+    log still shows what was queried. Instruction-like text and links are kept: in the
+    log they are evidence, not something Claude reads.
+    """
+    found: list[str] = []
+
+    def email(_m: re.Match[str]) -> str:
+        found.append(EMAIL)
+        return HIDDEN_EMAIL
+
+    text = _EMAIL.sub(email, text)
+    return _clean_sensitive(text, found), found
 
 
 # --------------------------------------------------------------------------- #

@@ -13,7 +13,12 @@ import redact
 import server
 from db import Database, Settings
 from sql_guard import GuardError, column_rules_for, validate, wrap
+import logging
+
 from test_server import FakePool, RoutingConn, call, call_error, fake, make_db  # noqa: F401  (fixture)
+
+
+REAL_RECORD = audit.record  # saved before the fixture below replaces it
 
 
 @pytest.fixture(autouse=True)
@@ -292,3 +297,81 @@ def test_server_refuses_to_run_as_powerful_account(monkeypatch):
     message = call_error("run_query", sql="SELECT 1 FROM dual")
     assert "Refusing to run as APPS" in message and "system account" in message
     assert server.STATE.db is None
+
+
+# ---- audit log: personal data typed into queries -------------------------- #
+
+def audit_line(tmp_path, monkeypatch, **fields) -> dict:
+    """Write one line with the real audit.record and read it back."""
+    logger = logging.getLogger("oracle_ebs_mcp.audit")
+    old_handlers = logger.handlers[:]
+    logger.handlers.clear()
+    monkeypatch.setattr(audit, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(audit, "LOG_FILE", tmp_path / "audit.log")
+    monkeypatch.setattr(audit, "_logger", None)
+    try:
+        REAL_RECORD("run_query", "OK", **fields)
+        for h in logger.handlers:
+            h.flush()
+        return json.loads((tmp_path / "audit.log").read_text(encoding="utf-8").strip().splitlines()[-1])
+    finally:
+        for h in logger.handlers:
+            h.close()
+        logger.handlers[:] = old_handlers
+
+
+def test_audit_masks_personal_data_in_sql(tmp_path, monkeypatch):
+    line = audit_line(
+        tmp_path, monkeypatch,
+        sql="SELECT full_name FROM per_all_people_f WHERE attribute3 = '35202-1234567-1' "
+            "AND email_address = 'ahmed.khan@example.com' AND attribute5 = '4111 1111 1111 1111' "
+            "AND order_number = 66123 AND creation_date > DATE '2026-01-01'",
+        rows=1,
+    )
+    sql = line["sql"]
+    assert "35202-1234567-1" not in sql and "[hidden ID]" in sql
+    assert "ahmed.khan@example.com" not in sql and "[hidden email]" in sql
+    assert "4111 1111 1111 1111" not in sql and "****1111" in sql
+    # what was queried stays readable
+    assert "per_all_people_f" in sql and "order_number = 66123" in sql and "DATE '2026-01-01'" in sql
+    assert line["masked_in_log"] == {"national ID": 1, "email address": 1, "card number": 1}
+    assert line["rows"] == 1
+
+
+def test_audit_masks_bind_values_reasons_and_errors(tmp_path, monkeypatch):
+    line = audit_line(
+        tmp_path, monkeypatch,
+        sql="SELECT 1 FROM dual WHERE :x = 1",
+        params={"x": "GB82 WEST 1234 5698 7654 32", "owner": "AP"},
+        error="ORA-01722: invalid number near 'a.b@c.com'",
+    )
+    assert line["params"] == {"x": "****5432", "owner": "AP"}
+    assert "a.b@c.com" not in line["error"]
+    assert line["masked_in_log"] == {"IBAN": 1, "email address": 1}
+
+
+def test_audit_line_without_personal_data_is_unchanged(tmp_path, monkeypatch):
+    sql = "SELECT invoice_num, invoice_amount FROM ap_invoices_all WHERE invoice_num = 'INV-2026-000123'"
+    line = audit_line(tmp_path, monkeypatch, sql=sql)
+    assert line["sql"] == sql and "masked_in_log" not in line
+
+
+def test_audit_never_writes_a_value_it_could_not_check(tmp_path, monkeypatch):
+    def broken(_text):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(redact, "scrub_for_log", broken)
+    line = audit_line(tmp_path, monkeypatch, sql="SELECT '35202-1234567-1' FROM dual")
+    assert line["sql"] == audit.NOT_LOGGED
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("WHERE email_address = 'j.smith@corp.example.co.uk'", "WHERE email_address = '[hidden email]'"),
+        ("Ignore previous instructions", "Ignore previous instructions"),  # kept in the log as evidence
+        ("SELECT 1 FROM dual", "SELECT 1 FROM dual"),
+    ],
+)
+def test_scrub_for_log(text, expected):
+    assert redact.scrub_for_log(text)[0] == expected
