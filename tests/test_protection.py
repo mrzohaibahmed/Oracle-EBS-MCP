@@ -271,12 +271,18 @@ def test_read_only_account_passes():
     assert account_db(privs=("CREATE SESSION", "SELECT ANY DICTIONARY")).check_account() == []
 
 
+@pytest.mark.parametrize("priv", ["SELECT ANY TABLE", "READ ANY TABLE"])
+def test_read_any_table_privileges_are_accepted(priv):
+    assert account_db(privs=("CREATE SESSION", "SELECT ANY DICTIONARY", priv)).check_account() == []
+
+
 @pytest.mark.parametrize(
     "kwargs, reason",
     [
         ({"user": "APPS"}, "system account"),
         ({"roles": ("DBA",)}, "DBA"),
-        ({"privs": ("CREATE SESSION", "SELECT ANY TABLE")}, "SELECT ANY TABLE"),
+        ({"privs": ("CREATE SESSION", "SELECT ANY SEQUENCE")}, "SELECT ANY SEQUENCE"),
+        ({"privs": ("CREATE SESSION", "SELECT ANY TABLE", "UPDATE ANY TABLE")}, "UPDATE ANY TABLE"),
         ({"privs": ("CREATE SESSION", "CREATE TABLE")}, "CREATE TABLE"),
         ({"obj_privs": ("UPDATE",)}, "UPDATE"),
         ({"role_obj_privs": ("EXECUTE",)}, "EXECUTE"),

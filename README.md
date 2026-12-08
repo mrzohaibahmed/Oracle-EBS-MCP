@@ -140,8 +140,15 @@ Claude instructions. So:
 **7. Refuses a powerful account.** Before its first query, the server checks its own account and
 refuses to run if it is an EBS or Oracle system account (`APPS`, `APPLSYS`, `SYS`, `SYSTEM`...), has a
 powerful role (`DBA`, `RESOURCE`, the Data Pump roles...), owns tables (other than `PLAN_TABLE`), or holds:
-- any system privilege other than `CREATE SESSION`, `ALTER SESSION`, `SELECT ANY DICTIONARY` and
-  `SET CONTAINER`. **This includes `SELECT ANY TABLE`**: grant SELECT on the objects instead.
+- any system privilege other than `CREATE SESSION`, `ALTER SESSION`, `SET CONTAINER`,
+  `SELECT ANY DICTIONARY`, `SELECT ANY TABLE` and `READ ANY TABLE`. So `CREATE ...`, any write or
+  `EXECUTE ANY ...` privilege and `SELECT ANY SEQUENCE` (it can advance sequences) are refused.
+
+`SELECT ANY TABLE` and `READ ANY TABLE` are accepted because they cannot change data, and every
+query still goes through the SQL guard and the data protection above. But they open every schema to
+anyone who uses the account's password in another SQL tool, where none of these protections apply,
+and `SELECT ANY TABLE` can also lock rows there. Grants on the objects you need are still the better
+setup (section 4).
 - any object privilege other than `SELECT` or `READ`, granted directly or through a role.
 
 If a check cannot run, the server also refuses. `uv run test_connection.py` runs the same check.
@@ -372,11 +379,14 @@ Do **not** grant `MCP_RO` any of these:
 - `EXECUTE` on any package
 - the `APPS` account or its roles
 - `RESOURCE` or `DBA`
-- `SELECT ANY TABLE` (it also exposes HR, payroll and bank data)
-- any `ANY` privilege other than `SELECT ANY DICTIONARY`
+- any `ANY` privilege other than `SELECT ANY DICTIONARY`, `SELECT ANY TABLE` or `READ ANY TABLE`
 
 The server checks this itself and refuses to run if the account has any of them (see
 [How sensitive data is protected](#how-sensitive-data-is-protected), point 7).
+
+The server accepts `SELECT ANY TABLE` and `READ ANY TABLE`, but prefer object grants: those two
+expose HR, payroll, bank data and the EBS credential tables to anyone who uses the `MCP_RO` password
+in another tool. If you use one, prefer `READ ANY TABLE`, which cannot lock rows.
 
 Notes:
 - `explain_plan` uses `PLAN_TABLE`, which every user can use by default (a public synonym for a temporary table).

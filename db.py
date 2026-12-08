@@ -49,9 +49,15 @@ METADATA_MAX_ROWS = 2000
 FORBIDDEN_ACCOUNTS = frozenset(
     "SYS SYSTEM APPS APPLSYS APPLSYSPUB APPS_NE SYSMAN DBSNMP XDB CTXSYS MDSYS OLAPSYS ORDSYS WMSYS".split()
 )
-# System privileges a read-only account may hold. Every other one (including SELECT ANY TABLE,
-# which also exposes HR, payroll and bank data) makes the server refuse to run.
-READ_ONLY_SYS_PRIVS = frozenset({"CREATE SESSION", "ALTER SESSION", "SELECT ANY DICTIONARY", "SET CONTAINER"})
+# System privileges a read-only account may hold. Every other one (CREATE ..., any write or
+# EXECUTE ANY privilege, SELECT ANY SEQUENCE, which can advance sequences) makes the server refuse
+# to run. SELECT/READ ANY TABLE are accepted: they cannot change data, and every query still goes
+# through the SQL guard and the data protection. They do expose every schema to anyone who uses
+# the account's password in another SQL tool, so object grants remain the better setup.
+READ_ONLY_SYS_PRIVS = frozenset({
+    "CREATE SESSION", "ALTER SESSION", "SET CONTAINER",
+    "SELECT ANY DICTIONARY", "SELECT ANY TABLE", "READ ANY TABLE",
+})
 POWERFUL_ROLES = frozenset(
     {"DBA", "IMP_FULL_DATABASE", "EXP_FULL_DATABASE", "DATAPUMP_EXP_FULL_DATABASE",
      "DATAPUMP_IMP_FULL_DATABASE", "RESOURCE", "SYSBACKUP", "SYSDG", "SYSKM", "PDB_DBA"}
