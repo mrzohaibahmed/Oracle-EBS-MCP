@@ -1,0 +1,91 @@
+{
+  "manifest_version": "0.4",
+  "name": "oracle-ebs",
+  "display_name": "Oracle EBS (read-only)",
+  "version": "0.2.0",
+  "description": "Explore and query an Oracle E-Business Suite database, strictly read-only.",
+  "long_description": "Lets Claude search the EBS catalogue, describe tables (columns, keys, EBS FND keys, comments) and run single SELECT queries against an Oracle E-Business Suite database.\n\nEvery statement passes a deny-by-default SQL guard (one SELECT or WITH query; no DML, DDL, PL/SQL, FOR UPDATE, package calls, db links or flashback; Oracle built-in functions only), is wrapped with a row cap, and runs in a READ ONLY transaction that is rolled back. Passwords, session tokens, national IDs, dates of birth and pay are hidden; bank account and card numbers are masked; values that look like card numbers, IBANs or national IDs are masked wherever they appear; and the server refuses to run as an account that can write. Every query, including every blocked one with its reason, is written to an audit log in %USERPROFILE%\\.oracle-ebs-mcp\\logs.\n\nConnect with a dedicated read-only database account (see the README for the DBA script). Oracle 12.1 and later work out of the box; Oracle 11g needs Oracle Instant Client 19 and its folder set below.",
+  "author": {
+    "name": "Oracle EBS MCP"
+  },
+  "license": "MIT",
+  "keywords": ["oracle", "ebs", "e-business suite", "sql", "database", "read-only"],
+  "server": {
+    "type": "uv",
+    "entry_point": "server.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--frozen", "--no-dev", "--directory", "${__dirname}", "server.py"],
+      "env": {
+        "ORACLE_USER": "${user_config.oracle_user}",
+        "ORACLE_PASSWORD": "${user_config.oracle_password}",
+        "ORACLE_DSN": "${user_config.oracle_dsn}",
+        "MAX_ROWS": "${user_config.max_rows}",
+        "QUERY_TIMEOUT_MS": "${user_config.query_timeout_ms}",
+        "ORACLE_CLIENT_LIB_DIR": "${user_config.oracle_client_lib_dir}",
+        "MCP_AUDIT_LOG_DIR": "${HOME}/.oracle-ebs-mcp/logs",
+        "MCP_POLICY_FILE": "${HOME}/.oracle-ebs-mcp/policy.json"
+      }
+    }
+  },
+  "tools": [
+    {"name": "list_schemas", "description": "List schemas that own tables, views or synonyms, with object counts."},
+    {"name": "list_tables", "description": "List tables and views in a schema, filtered by name, with row-count estimates and comments."},
+    {"name": "describe_table", "description": "Describe a table or view: columns, types, nullability, primary/unique/foreign keys, unique indexes, EBS FND keys and comments."},
+    {"name": "search_objects", "description": "Find tables, views and other objects by name (ALL_OBJECTS) and by table comment (ALL_TAB_COMMENTS)."},
+    {"name": "run_query", "description": "Run one read-only SELECT or WITH query and return a markdown table (row-capped, timed out, audited)."},
+    {"name": "explain_plan", "description": "Show the optimizer execution plan for a SELECT or WITH query without running it."}
+  ],
+  "user_config": {
+    "oracle_user": {
+      "type": "string",
+      "title": "Oracle username",
+      "description": "The read-only database account, e.g. MCP_RO.",
+      "default": "MCP_RO",
+      "required": true
+    },
+    "oracle_password": {
+      "type": "string",
+      "title": "Oracle password",
+      "description": "Password for the read-only account. Stored securely by Claude Desktop.",
+      "sensitive": true,
+      "required": true
+    },
+    "oracle_dsn": {
+      "type": "string",
+      "title": "Database (DSN)",
+      "description": "Easy Connect string host:port/service_name, e.g. ebsdb01.example.com:1521/EBSPROD.",
+      "required": true
+    },
+    "max_rows": {
+      "type": "number",
+      "title": "Maximum rows per query",
+      "description": "The most rows run_query returns. Claude can ask for fewer, never more.",
+      "default": 200,
+      "min": 1,
+      "max": 2000,
+      "required": false
+    },
+    "query_timeout_ms": {
+      "type": "number",
+      "title": "Query timeout (milliseconds)",
+      "description": "Each database call is cancelled after this long. 30000 = 30 seconds.",
+      "default": 30000,
+      "min": 1000,
+      "max": 600000,
+      "required": false
+    },
+    "oracle_client_lib_dir": {
+      "type": "directory",
+      "title": "Oracle Instant Client folder (Oracle 11g only)",
+      "description": "Leave empty for Oracle 12.1 and later. For 11g, the folder of Oracle Instant Client 19, e.g. C:\\oracle\\instantclient_19_25.",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "python": ">=3.12"
+    }
+  }
+}

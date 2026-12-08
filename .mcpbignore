@@ -1,0 +1,21 @@
+# Never ship secrets or local state
+.env
+.env.*
+logs/
+*.mcpb
+# Each installation keeps its own policy in %USERPROFILE%\.oracle-ebs-mcp\policy.json
+policy.json
+
+# The uv server type must not bundle a venv: Claude Desktop installs the
+# dependencies from pyproject.toml / uv.lock on the user's machine.
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.claude/
+.vscode/
+node_modules/
+
+# Development only
+tests/

@@ -1,0 +1,6 @@
+{
+  "hide_columns": ["XX_.*_SECRET", "XX_API_KEY"],
+  "mask_columns": ["XX_VENDOR_ACCOUNT_REF"],
+  "deny_tables": ["XX_INTEGRATION_CREDENTIALS"],
+  "secret_profile_options": ["XX_API_KEY"]
+}
