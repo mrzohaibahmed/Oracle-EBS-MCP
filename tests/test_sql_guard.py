@@ -95,8 +95,25 @@ BLOCKED = [
     ("dblink", "SELECT * FROM fnd_user@prod_link", "@"),
     ("dblink_schema", "SELECT * FROM apps.fnd_user@prod_link u", "@"),
     ("dblink_quoted", 'SELECT * FROM "FND_USER@PROD"', "@"),
-    ("sys_dot", "SELECT * FROM sys.user$", "SYS."),
-    ("sys_dot_spaced", "SELECT * FROM sys . obj$", "SYS."),
+    ("sys_dot", "SELECT * FROM sys.user$", "system schema SYS"),
+    ("sys_dot_spaced", "SELECT * FROM sys . obj$", "system schema SYS"),
+    # --- system schemas, however the owner is written ------------------------------
+    ("sys_quoted", 'SELECT name, SUBSTR(spare4, 1, 30) h FROM "SYS".USER$', "system schema SYS"),
+    ("sys_quoted_lower", 'SELECT name FROM "SYS" . "USER$"', "system schema SYS"),
+    ("system_schema", "SELECT * FROM system.aud$", "system schema SYSTEM"),
+    ("system_quoted", 'SELECT * FROM "SYSTEM".aud$', "system schema SYSTEM"),
+    ("xdb_schema", "SELECT * FROM xdb.xdb$resource", "system schema XDB"),
+    ("sys_in_subquery", 'SELECT 1 FROM dual WHERE EXISTS (SELECT 1 FROM "SYS".link$)', "system schema SYS"),
+    ("sys_in_cte", 'WITH u AS (SELECT name FROM "SYS".user$) SELECT name FROM u', "system schema SYS"),
+    ("sys_in_join", 'SELECT 1 FROM dual d JOIN "SYS".user$ u ON 1 = 1', "system schema SYS"),
+    ("sys_column_qualifier", 'SELECT "SYS".user$.name FROM "SYS".user$', "system schema SYS"),
+    ("dbms_quoted", 'SELECT "DBMS_RANDOM".value FROM dual', "DBMS_"),
+    # --- sequences: NEXTVAL is a write -----------------------------------------------
+    ("nextval", "SELECT ap.ap_invoices_s.NEXTVAL FROM dual", "NEXTVAL"),
+    ("nextval_lower", "select po_headers_s.nextval from dual", "NEXTVAL"),
+    ("nextval_quoted", 'SELECT po_headers_s."NEXTVAL" FROM dual', "NEXTVAL"),
+    ("nextval_in_subquery", "SELECT a FROM t WHERE a = (SELECT s.NEXTVAL FROM dual)", "NEXTVAL"),
+    ("currval", "SELECT po_headers_s.CURRVAL FROM dual", "CURRVAL"),
     ("flashback_as_of", "SELECT * FROM fnd_user AS OF TIMESTAMP SYSDATE - 1", "AS OF"),
     ("flashback_as_of_scn", "SELECT * FROM fnd_user as  of scn 12345", "AS OF"),
     # --- rule 4: root type -------------------------------------------------------
@@ -153,6 +170,10 @@ ALLOWED = [
     "SELECT COUNT(DISTINCT vendor_id) FROM po_headers_all",
     "SELECT * FROM v$version",
     "SELECT user_name FROM fnd_user WHERE user_name LIKE 'SYS%'",
+    "SELECT owner, table_name FROM all_tables WHERE owner = 'SYS'",
+    "SELECT sys_context_value, system_flag, nextval_date FROM xx_t",
+    "SELECT 'SYS.USER$ and NEXTVAL' AS s FROM dual",
+    "SELECT * FROM applsys.fnd_application",
 ]
 
 

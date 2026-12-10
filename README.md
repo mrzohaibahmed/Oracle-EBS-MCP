@@ -41,11 +41,16 @@ this. For each request, `run_readonly`:
    `MINUS` and `INTERSECT` are rejected.
 5. **Syntax tree.** No INSERT, UPDATE, DELETE, MERGE, DDL, GRANT/REVOKE, transaction control,
    `FOR UPDATE`, `SELECT ... INTO` or unparsed command anywhere, including in subqueries and CTEs.
+   No table or column owned by an Oracle system schema (`SYS`, `SYSTEM`, `XDB`, `AUDSYS`... see
+   `SYSTEM_SCHEMAS` in `sql_guard.py`), however the owner is written: `sys.user$`, `"SYS".USER$` and
+   `sys . user$` are all refused. The data dictionary views (`ALL_TABLES`, `V$VERSION`...) still work.
    Sensitive tables and columns are also checked here: see
    [How sensitive data is protected](#how-sensitive-data-is-protected).
-6. **Keyword scan.** This is case-insensitive and ignores string literals:
+6. **Keyword scan.** This is case-insensitive, ignores string literals, and reads quoted identifiers
+   without their quotes, as Oracle does (`"SYS".X` is `SYS.X`):
    - **Rejected words:** INSERT, UPDATE, DELETE, MERGE, CREATE, DROP, ALTER, TRUNCATE, GRANT, REVOKE,
-     RENAME, COMMIT, ROLLBACK, SAVEPOINT, LOCK, EXECUTE, EXEC, CALL, BEGIN, DECLARE.
+     RENAME, COMMIT, ROLLBACK, SAVEPOINT, LOCK, EXECUTE, EXEC, CALL, BEGIN, DECLARE, NEXTVAL, CURRVAL.
+     (`SELECT seq.NEXTVAL FROM dual` looks like a read but uses up a sequence number.)
    - **Rejected phrases and prefixes:** FOR UPDATE, WITH FUNCTION, WITH PROCEDURE, `DBMS_`, `UTL_`,
      `SYS.`, AS OF, and `@` (database links).
    - **Whole words only.** `LAST_UPDATE_DATE` is fine, but a column or alias named exactly `LOCK` or
@@ -56,6 +61,9 @@ this. For each request, `run_readonly`:
    - Only Oracle built-ins on an allowlist may be called, such as COUNT, SUM, TO_CHAR, TRUNC, NVL,
      DECODE and SUBSTR (the full list is `ALLOWED_FUNCTIONS` in `sql_guard.py`).
    - Custom functions are rejected.
+   - If the data protection rewrote the query (masked columns, secret profile options), the SQL that
+     will actually run is generated again from the syntax tree and goes through all of these checks a
+     second time before it reaches Oracle.
 8. **Rewrite.** The query is wrapped as `SELECT * FROM (<query>) FETCH FIRST :max_rows ROWS ONLY`.
    - On 11g it becomes `SELECT * FROM (<query>) WHERE ROWNUM <= :max_rows`, chosen automatically
      from the database version.
@@ -102,9 +110,11 @@ from one person's pay (a total grouped by person *is* that person's pay).
 **2. Masked columns.** Bank account and card numbers are shown as `****1234` (last 4 characters):
 names containing BANK_ACCOUNT_NUM, CARD_NUM, CC_NUM or ROUTING_NUM, and `IBAN`, `IBAN_*`, `*_IBAN`,
 `CCNUMBER`. In every select list, subqueries and CTEs included, the column is rewritten to
-`'****' || SUBSTR(col, -4)`, whatever expression or alias it is in. WHERE, JOIN, GROUP BY and
-ORDER BY keep the real value, so filters still work. `HZ_CUST_ACCOUNTS.ACCOUNT_NUMBER` (the customer
-number) is not masked.
+`'****' || SUBSTR(col, -4)`, whatever expression or alias it is in. A masked column may appear
+**only** in a select list: a query that uses it in WHERE, JOIN, GROUP BY, HAVING, ORDER BY or
+CONNECT BY is refused, because a series of filters such as `LIKE '1%'`, `LIKE '12%'`... would give the
+whole number away. Filter on another column instead (the account ID, supplier or site).
+`HZ_CUST_ACCOUNTS.ACCOUNT_NUMBER` (the customer number) is not masked.
 
 **3. Denied tables.** `ICX_SESSIONS`, `ICX_SESSION_ATTRIBUTES` and `ICX_TRANSACTIONS` hold live session
 tokens, which let anyone act as a signed-in EBS user. Any query that reads them is refused.
@@ -190,9 +200,8 @@ The built-in rules always apply. To add more, create a policy file:
   through. Add such names to `policy.json`.
 - **Other views over a protected table** (a custom view on `FND_PROFILE_OPTION_VALUES`, or one that
   renames `BANK_ACCOUNT_NUM`) are only covered if their column names match a rule.
-- **Filters still see real values.** A masked column can be used in WHERE, so a determined series of
-  queries could work out a bank account number digit by digit. Approval prompts in Claude Desktop
-  and the audit log are the controls for that.
+- **Masked columns reached through `SELECT *` can still be sorted by position** (`ORDER BY 5`). That
+  reveals only the order of the numbers, never their digits, since no filter can test the real value.
 
 ## Install as a Claude Desktop extension (recommended)
 
@@ -421,8 +430,10 @@ The tests need no database. They cover:
 - that every request uses a read-only, rolled-back transaction
 - a check that `cursor.execute` appears only in `run_readonly` and that nothing calls `commit()`
 - each tool end to end against a fake database
+- system schemas written in any form (`"SYS".USER$`), sequence `NEXTVAL`/`CURRVAL`, and the second
+  check of rewritten SQL
 - the sensitive-data rules: hidden and masked columns (including aliases, functions, subqueries and
-  UNIONs), payroll scoping, denied tables, secret profile options, the policy file, value checks with
+  UNIONs), masked columns refused in WHERE/JOIN/GROUP BY/HAVING/ORDER BY, payroll scoping, denied tables, secret profile options, the policy file, value checks with
   their false positives, instruction-like text, and the account check
 
 ## 7. Try it in the MCP Inspector

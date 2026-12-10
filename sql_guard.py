@@ -7,15 +7,23 @@
   4. sqlglot (dialect oracle) must parse it, and the root must be a SELECT
      (with or without WITH) or a UNION of SELECTs.
   5. The whole syntax tree, subqueries and CTEs included, must hold no DML, DDL,
-     DCL, transaction control, locking, SELECT INTO or unparsed command node.
+     DCL, transaction control, locking, SELECT INTO or unparsed command node, and
+     no table or column owned by an Oracle system schema (SYS, SYSTEM, XDB...),
+     however the owner is spelled or quoted.
   5b. Sensitive data (policy.py): a query reading a denied table (session tokens)
      or naming a hidden column (passwords, national IDs, pay...), aliased or not, is
      rejected; SELECT * is rejected where Oracle could rename its columns (set
      operations, WITH column lists). db.run_readonly() hides and masks columns in
      every other SELECT * result.
-  6. Keyword scan, case-insensitive, outside string literals: INSERT, UPDATE,
+  5c. Masked columns (bank accounts, card numbers) may appear only in a select
+     list, where 7b masks them. Anywhere else (WHERE, JOIN, GROUP BY, HAVING,
+     ORDER BY, CONNECT BY...) they are rejected: a filter on the real value would
+     let a series of queries work the number out digit by digit.
+  6. Keyword scan, case-insensitive, outside string literals, with the quotes
+     taken off identifiers ("SYS".X is SYS.X): INSERT, UPDATE,
      DELETE, MERGE, CREATE, DROP, ALTER, TRUNCATE, GRANT, REVOKE, RENAME, COMMIT,
-     ROLLBACK, SAVEPOINT, LOCK, EXECUTE, EXEC, CALL, BEGIN, DECLARE, FOR UPDATE,
+     ROLLBACK, SAVEPOINT, LOCK, EXECUTE, EXEC, CALL, BEGIN, DECLARE, NEXTVAL,
+     CURRVAL (a sequence's NEXTVAL is a write), FOR UPDATE,
      WITH FUNCTION, WITH PROCEDURE, DBMS_, UTL_, SYS., AS OF and @ are rejected.
   7. Function calls: calls into packages or schemas (x.f(...)) are rejected, and
      only functions on ALLOWED_FUNCTIONS (Oracle built-ins) may be called.
@@ -23,6 +31,8 @@
      list to '****' || their last 4 characters.
   7c. Secret rows: every reference to FND_PROFILE_OPTION_VALUES is replaced by a
      subquery without the rows of password-like profile options (GUEST_USER_PWD...).
+  7d. If 7b or 7c changed the query, the SQL sqlglot generates from the tree is
+     what runs, so it goes through rules 1-7 again before it is returned.
   8. Rewrite: SELECT * FROM (<query>) FETCH FIRST :max_rows ROWS ONLY
      (11g: SELECT * FROM (<query>) WHERE ROWNUM <= :max_rows).
 
@@ -246,12 +256,32 @@ def _is_select_or_union(node: exp.Expression) -> bool:
     return False
 
 
+# Oracle's own schemas: password hashes (SYS.USER$), db link passwords (SYS.LINK$) and
+# other internals. The data dictionary stays readable through its public synonyms
+# (ALL_TABLES, ALL_OBJECTS, V$VERSION...), which carry no owner.
+SYSTEM_SCHEMAS = frozenset(
+    """
+    SYS SYSTEM AUDSYS XDB DBSNMP SYSMAN CTXSYS MDSYS MDDATA OLAPSYS ORDSYS ORDDATA ORDPLUGINS
+    SI_INFORMTN_SCHEMA WMSYS OUTLN LBACSYS DVSYS DVF GSMADMIN_INTERNAL OJVMSYS APPQOSSYS
+    SYSBACKUP SYSDG SYSKM SYSRAC DBSFWUSER REMOTE_SCHEDULER_AGENT EXFSYS ORACLE_OCM OWBSYS
+    FLOWS_FILES ANONYMOUS DIP
+    """.split()
+)
+
+
 def _check_tree(root: exp.Expression) -> None:
-    """Rule 5: nothing but query nodes anywhere, subqueries and CTEs included."""
+    """Rule 5: nothing but query nodes anywhere, subqueries and CTEs included, and
+    nothing owned by a system schema. sqlglot has already taken the quotes off
+    names, so "SYS".USER$, sys . user$ and SYS.USER$ are all caught here."""
     for node in root.walk():
         for node_type, label in _FORBIDDEN_NODES.items():
             if isinstance(node, node_type):
                 raise GuardError(f"{label} is not allowed (found inside the query).")
+        if isinstance(node, (exp.Table, exp.Column)):
+            for part in ("catalog", "db"):
+                owner = node.text(part).upper()
+                if owner in SYSTEM_SCHEMAS:
+                    raise GuardError(f"objects owned by the Oracle system schema {owner} cannot be queried.")
 
 
 # --------------------------------------------------------------------------- #
@@ -319,6 +349,35 @@ def _check_sensitive(root: exp.Expression, pol: policy.Policy, tables: frozenset
         alias = cte.args.get("alias")
         if alias is not None and alias.args.get("columns"):
             raise GuardError("SELECT * cannot be used with a WITH clause that renames its columns: list the columns instead.")
+
+
+# --------------------------------------------------------------------------- #
+# Rule 5c: masked columns may only be selected, never filtered, joined or sorted on
+# --------------------------------------------------------------------------- #
+
+
+def _in_select_list(column: exp.Column) -> bool:
+    """True if the column sits in the select list of its nearest SELECT (inside any
+    expression there), not in its WHERE, JOIN, GROUP BY, HAVING, ORDER BY or other clause."""
+    node: exp.Expression = column
+    while node.parent is not None and not isinstance(node.parent, exp.Select):
+        node = node.parent
+    return node.parent is not None and node.arg_key == "expressions"
+
+
+def _check_masked_usage(root: exp.Expression, pol: policy.Policy, tables: frozenset[str]) -> None:
+    """Rule 5c. In a select list a MASK column is rewritten to ****1234 (rule 7b), whatever
+    expression it is in, so nothing there can see the real value. Anywhere else the real
+    value would be compared or sorted, and WHERE bank_account_num LIKE '1%', '12%'... would
+    give the whole number away one digit at a time. So that is refused."""
+    for column in root.find_all(exp.Column):
+        rule = pol.column_rule(column.name, tables)
+        if rule is not None and rule.action == policy.MASK and not _in_select_list(column):
+            raise GuardError(
+                f"column {column.name.upper()} holds {rule.label} data, which is masked: it can be selected "
+                "(shown as ****1234) but not used in WHERE, JOIN, GROUP BY, HAVING, ORDER BY or other "
+                "conditions. Filter on another column instead, such as the account or supplier ID."
+            )
 
 
 # --------------------------------------------------------------------------- #
@@ -413,6 +472,7 @@ _FORBIDDEN_WORDS = (
     "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE",
     "GRANT", "REVOKE", "RENAME", "COMMIT", "ROLLBACK", "SAVEPOINT", "LOCK",
     "EXECUTE", "EXEC", "CALL", "BEGIN", "DECLARE",
+    "NEXTVAL", "CURRVAL",  # SELECT seq.NEXTVAL advances the sequence: a write
 )
 _FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(rf"{_W}FOR\s+UPDATE{_E}", re.I), "FOR UPDATE"),
@@ -430,6 +490,15 @@ _FORBIDDEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 def _code_only(segments: list[tuple[str, str]]) -> str:
     """The SQL with string literals blanked to '' and comments removed."""
     return "".join("''" if kind == "string" else " " if kind == "comment" else part for kind, part in segments)
+
+
+def _code_unquoted(segments: list[tuple[str, str]]) -> str:
+    """Like _code_only, but quoted identifiers lose their quotes, as Oracle reads them:
+    "SYS".USER$ is SYS.USER$ and "DBMS_LOB" is DBMS_LOB. For the keyword scan only."""
+    return "".join(
+        "''" if kind == "string" else " " if kind == "comment" else part[1:-1] if kind == "ident" else part
+        for kind, part in segments
+    )
 
 
 def _check_keywords(code: str) -> None:
@@ -510,22 +579,37 @@ def _check_function_calls(code: str, cte_names: set[str]) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def validate(sql: str) -> str:
-    """Run rules 1-7. Returns the normalized query, or raises GuardError with the reason."""
-    text = normalize(sql)  # rules 1, 2
+def _check(text: str) -> tuple[exp.Expression, policy.Policy, frozenset[str]]:
+    """Rules 3-7 on normalized text. Returns the parsed tree, the policy and the tables read."""
     _check_first_keyword(text)  # rule 3
     root = _parse(text)  # rule 4
     _check_tree(root)  # rule 5
     pol = _policy()
     tables = query_tables(root)
     _check_sensitive(root, pol, tables)  # rule 5b
-    code = _code_only(_lex(text))
-    _check_keywords(code)  # rule 6
+    _check_masked_usage(root, pol, tables)  # rule 5c
+    segments = _lex(text)
+    _check_keywords(_code_unquoted(segments))  # rule 6
     cte_names = {cte.alias_or_name.upper() for cte in root.find_all(exp.CTE)}
-    _check_function_calls(code, cte_names)  # rule 7
+    _check_function_calls(_code_only(segments), cte_names)  # rule 7
+    return root, pol, tables
+
+
+def validate(sql: str) -> str:
+    """Run rules 1-7. Returns the normalized query, or raises GuardError with the reason."""
+    text = normalize(sql)  # rules 1, 2
+    root, pol, tables = _check(text)  # rules 3-7
     changed = _mask_projections(root, pol, tables)  # rule 7b
     changed = _protect_secret_rows(root, pol) or changed  # rule 7c
-    return root.sql(dialect=DIALECT) if changed else text
+    if not changed:
+        return text
+    # Rule 7d: the text generated from the rewritten tree is what runs, so check it again.
+    try:
+        rewritten = normalize(root.sql(dialect=DIALECT))
+        _check(rewritten)
+    except GuardError as exc:
+        raise GuardError(f"the query failed the checks after its sensitive columns were protected ({exc})") from None
+    return rewritten
 
 
 def wrap(validated_sql: str, style: RowLimitStyle = RowLimitStyle.FETCH_FIRST) -> str:

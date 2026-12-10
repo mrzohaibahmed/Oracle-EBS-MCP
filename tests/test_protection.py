@@ -85,11 +85,101 @@ def test_business_queries_unchanged(sql):
 MASKED = "CASE WHEN {c} IS NULL THEN NULL ELSE '****' || SUBSTR({c}, -4) END"
 
 
-def test_masked_column_keeps_its_name_and_filters_keep_the_real_value():
-    out = validate("SELECT bank_account_num FROM iby_ext_bank_accounts WHERE bank_account_num = '123'")
+def test_masked_column_keeps_its_name():
+    out = validate("SELECT bank_account_num FROM iby_ext_bank_accounts WHERE ext_bank_account_id = 42")
     assert out.startswith("SELECT " + MASKED.format(c="bank_account_num") + " AS bank_account_num FROM")
-    assert out.endswith("WHERE bank_account_num = '123'")
+    assert out.endswith("WHERE ext_bank_account_id = 42")
     wrap(out)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Each of these would let a series of queries work out the real number digit by digit.
+        "SELECT COUNT(*) FROM iby_ext_bank_accounts WHERE bank_account_num LIKE '12%'",
+        "SELECT ext_bank_account_id FROM iby_ext_bank_accounts WHERE bank_account_num = '123'",
+        "SELECT ext_bank_account_id FROM iby_ext_bank_accounts WHERE SUBSTR(bank_account_num, 5, 1) = '7'",
+        "SELECT ext_bank_account_id FROM iby_ext_bank_accounts WHERE bank_account_num > '5'",
+        "SELECT ext_bank_account_id FROM iby_ext_bank_accounts ORDER BY bank_account_num",
+        "SELECT bank_account_num FROM iby_ext_bank_accounts ORDER BY bank_account_num",
+        "SELECT COUNT(*) FROM iby_ext_bank_accounts GROUP BY SUBSTR(bank_account_num, 1, 1)",
+        "SELECT COUNT(*) FROM iby_ext_bank_accounts GROUP BY org_id HAVING MAX(iban) > 'DE5'",
+        "SELECT a.vendor_id FROM ap_suppliers a JOIN iby_ext_bank_accounts b ON b.bank_account_num = a.attribute1",
+        "SELECT 1 FROM dual WHERE EXISTS (SELECT 1 FROM iby_creditcard WHERE ccnumber LIKE '4%')",
+        "SELECT (SELECT COUNT(*) FROM iby_creditcard c WHERE c.ccnumber LIKE '4%') AS n FROM dual",
+        "WITH b AS (SELECT * FROM iby_ext_bank_accounts) SELECT COUNT(*) FROM b WHERE bank_account_num LIKE '1%'",
+        "SELECT x.ext_bank_account_id FROM (SELECT * FROM iby_ext_bank_accounts) x WHERE x.iban LIKE 'DE%'",
+        "SELECT a FROM t UNION SELECT b FROM u ORDER BY card_number",
+        "SELECT id FROM xx_cards START WITH card_number LIKE '4%' CONNECT BY PRIOR id = parent_id",
+        'SELECT 1 FROM iby_ext_bank_accounts WHERE "BANK_ACCOUNT_NUM" LIKE \'1%\'',
+    ],
+)
+def test_masked_column_cannot_be_filtered_joined_or_sorted(sql):
+    with pytest.raises(GuardError, match="masked"):
+        validate(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # In a select list every use is masked first, so nothing there sees the real value.
+        "SELECT ROW_NUMBER() OVER (ORDER BY bank_account_num) rn FROM iby_ext_bank_accounts",
+        "SELECT CASE WHEN bank_account_num LIKE '1%' THEN 'y' END AS f FROM iby_ext_bank_accounts",
+        "SELECT ext_bank_account_id FROM iby_ext_bank_accounts WHERE ext_bank_account_id IN "
+        "(SELECT ext_bank_account_id FROM iby_ext_bank_accounts WHERE org_id = 1)",
+        "SELECT bank_account_num, iban FROM iby_ext_bank_accounts WHERE org_id = 1 ORDER BY ext_bank_account_id",
+    ],
+)
+def test_masked_column_in_select_list_is_allowed_and_masked(sql):
+    out = validate(sql)
+    wrap(out)
+    if "bank_account_num" in sql:
+        assert MASKED.format(c="bank_account_num") in out
+
+
+def test_masking_inside_select_list_hides_real_value_from_conditions():
+    out = validate("SELECT CASE WHEN bank_account_num LIKE '1%' THEN 'y' END AS f FROM iby_ext_bank_accounts")
+    # The LIKE now tests the masked text, not the real number.
+    assert "CASE WHEN " + MASKED.format(c="bank_account_num") + " LIKE '1%'" in out
+
+
+# ---- rule 7d: rewritten SQL is checked again -------------------------------- #
+
+def test_rewritten_query_is_checked_again(monkeypatch):
+    import sql_guard
+    calls = []
+    real = sql_guard._check
+
+    def spy(text):
+        calls.append(text)
+        return real(text)
+
+    monkeypatch.setattr(sql_guard, "_check", spy)
+    out = sql_guard.validate("SELECT bank_account_num FROM iby_ext_bank_accounts")
+    assert len(calls) == 2 and calls[1] == out and "****" in out
+
+
+def test_unchanged_query_is_checked_once(monkeypatch):
+    import sql_guard
+    calls = []
+    real = sql_guard._check
+    monkeypatch.setattr(sql_guard, "_check", lambda text: (calls.append(text), real(text))[1])
+    sql = "SELECT invoice_num FROM ap_invoices_all"
+    assert sql_guard.validate(sql) == sql and len(calls) == 1
+
+
+def test_rewrite_that_fails_the_checks_is_refused(monkeypatch):
+    import sql_guard
+    from sqlglot import exp
+    real_sql = exp.Expression.sql
+
+    def bad_sql(self, *args, **kwargs):  # simulate a sqlglot bug that emits something unsafe
+        text = real_sql(self, *args, **kwargs)
+        return text.replace("FROM iby_ext_bank_accounts", "FROM \"SYS\".user$") if self.parent is None else text
+
+    monkeypatch.setattr(exp.Expression, "sql", bad_sql)
+    with pytest.raises(GuardError, match="after its sensitive columns were protected"):
+        sql_guard.validate("SELECT bank_account_num FROM iby_ext_bank_accounts")
 
 
 @pytest.mark.parametrize(
